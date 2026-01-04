@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Host - Mini Conference</title>
+    <style>
+        body { margin: 0; font-family: sans-serif; background: #1a1a1a; color: white; height: 100vh; display: flex; flex-direction: column; }
+        header { display: flex; justify-content: space-between; padding: 1rem; background: #2d2d2d; align-items: center; box-shadow: 0 2px 5px rgba(0,0,0,0.2); }
+        .btn-leave { background: #dc3545; color: white; border: none; padding: 0.5rem 1rem; border-radius: 4px; cursor: pointer; font-size: 1rem; font-weight: bold; }
+        .btn-leave:hover { background: #c82333; }
+        .room-code { cursor: pointer; background: #444; padding: 0.5rem 1rem; border-radius: 4px; display: flex; align-items: center; gap: 0.5rem; transition: background 0.2s; }
+        .room-code:hover { background: #555; }
+        main { flex: 1; display: flex; justify-content: center; align-items: center; position: relative; overflow: hidden; }
+        video { max-width: 100%; max-height: 100%; background: black; }
+        footer { padding: 1rem; background: #2d2d2d; display: flex; justify-content: center; gap: 1rem; box-shadow: 0 -2px 5px rgba(0,0,0,0.2); }
+        button.control { padding: 0.8rem 1.5rem; border: none; border-radius: 50px; cursor: pointer; font-size: 1rem; background: #333; color: white; transition: all 0.2s; display: flex; align-items: center; gap: 0.5rem; }
+        button.control:hover { background: #444; }
+        button.control.active { background: #28a745; color: white; }
+        button.control.sharing { background: #007bff; }
+        
+        #toast { visibility: hidden; min-width: 250px; background-color: #333; color: #fff; text-align: center; border-radius: 4px; padding: 16px; position: fixed; z-index: 100; left: 50%; bottom: 80px; transform: translateX(-50%); font-size: 17px; box-shadow: 0 4px 12px rgba(0,0,0,0.3); }
+        #toast.show { visibility: visible; animation: fadein 0.5s, fadeout 0.5s 2.5s; }
+        @keyframes fadein { from {bottom: 0; opacity: 0;} to {bottom: 80px; opacity: 1;} }
+        @keyframes fadeout { from {bottom: 80px; opacity: 1;} to {bottom: 0; opacity: 0;} }
+
+        .guest-counter { position: absolute; top: 20px; left: 20px; background: rgba(0,0,0,0.6); padding: 8px 12px; border-radius: 20px; font-size: 0.9rem; display: flex; align-items: center; gap: 5px; }
+    </style>
+</head>
+<body>
+    <header>
+        <button class="btn-leave" onclick="endConference()">Leave</button>
+        <div class="room-code" onclick="copyCode()" title="Click to copy">
+            <span id="roomDisplay">Generating Room...</span>
+            <span>📋</span>
+        </div>
+    </header>
+
+    <main>
+        <video id="localVideo" autoplay muted playsinline></video>
+        <div class="guest-counter">
+            👥 <span id="guestCount">0</span> Guests
+        </div>
+    </main>
+
+    <footer>
+        <button id="btnMic" class="control active" onclick="toggleMic()">🎤 Mic On</button>
+        <button id="btnScreen" class="control" onclick="toggleScreen()">🖥️ Share Screen</button>
+    </footer>
+
+    <div id="toast">Room Code Copied!</div>
+
+    <script>
+        let pc;
+        let ws;
+        let localStream;
+        let screenStream;
+        let currentRoomId = "";
+
+        window.onload = startConference;
+
+        async function startConference() {
+            ws = new WebSocket("ws://" + location.host + "/ws");
+            
+            ws.onopen = () => {
+                ws.send(JSON.stringify({ type: "create_room", data: "" }));
+            };
+
+            ws.onmessage = async (event) => {
+                const msg = JSON.parse(event.data);
+                
+                if (msg.type === "room_created") {
+                    currentRoomId = msg.data;
+                    document.getElementById('roomDisplay').innerText = "Code: " + currentRoomId;
+                    startWebRTC();
+                } else if (msg.type === "error") {
+                    showToast(msg.data);
+                    setTimeout(() => location.href = '/', 2000);
+                } else if (msg.type === "answer") {
+                    await pc.setRemoteDescription(JSON.parse(msg.data));
+                } else if (msg.type === "candidate") {
+                    await pc.addIceCandidate(JSON.parse(msg.data));
+                } else if (msg.type === "user_update") {
+                    const data = JSON.parse(msg.data);
+                    document.getElementById('guestCount').innerText = data.guest_count;
+                }
+            };
+        }
+
+        async function startWebRTC() {
+            pc = new RTCPeerConnection({
+                iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
+            });
+
+            pc.onicecandidate = event => {
+                if (event.candidate) {
+                    ws.send(JSON.stringify({ type: "candidate", data: JSON.stringify(event.candidate) }));
+                }
+            };
+
+            // Only Audio initially
+            localStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            ws.send(JSON.stringify({ type: "offer", data: JSON.stringify(offer) }));
+        }
+
+        function toggleMic() {
+            const audioTrack = localStream.getAudioTracks()[0];
+            audioTrack.enabled = !audioTrack.enabled;
+            const btn = document.getElementById('btnMic');
+            if (audioTrack.enabled) {
+                btn.classList.add('active');
+                btn.innerHTML = "🎤 Mic On";
+            } else {
+                btn.classList.remove('active');
+                btn.innerHTML = "🎤 Mic Off";
+            }
+        }
+
+        async function toggleScreen() {
+            if (!screenStream) {
+                try {
+                    screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+                    const videoTrack = screenStream.getVideoTracks()[0];
+                    
+                    // Add track to PC
+                    const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+                    if (sender) {
+                        sender.replaceTrack(videoTrack);
+                    } else {
+                        pc.addTrack(videoTrack, screenStream);
+                        // Renegotiate
+                        const offer = await pc.createOffer();
+                        await pc.setLocalDescription(offer);
+                        ws.send(JSON.stringify({ type: "offer", data: JSON.stringify(offer) }));
+                    }
+
+                    // Show in local video
+                    document.getElementById('localVideo').srcObject = screenStream;
+                    document.getElementById('btnScreen').classList.add('sharing');
+                    document.getElementById('btnScreen').innerHTML = "🛑 Stop Sharing";
+
+                    videoTrack.onended = () => {
+                        stopScreenSharing();
+                    };
+                } catch (e) {
+                    console.error(e);
+                }
+            } else {
+                stopScreenSharing();
+            }
+        }
+
+        function stopScreenSharing() {
+            if (screenStream) {
+                screenStream.getTracks().forEach(t => t.stop());
+                screenStream = null;
+                
+                // Remove video track from PC or replace with null/black? 
+                // For simplicity, we just stop sending.
+                // Ideally we should renegotiate to remove the track, but replacing with null works too.
+                const sender = pc.getSenders().find(s => s.track && s.track.kind === 'video');
+                if (sender) {
+                    // sender.replaceTrack(null); // This might stop the stream on the other end
+                    // Or we can just leave it.
+                }
+                
+                document.getElementById('localVideo').srcObject = null;
+                document.getElementById('btnScreen').classList.remove('sharing');
+                document.getElementById('btnScreen').innerHTML = "🖥️ Share Screen";
+            }
+        }
+
+        function endConference() {
+            if (confirm("Are you sure you want to end the conference?")) {
+                ws.close();
+                location.href = '/';
+            }
+        }
+
+        function copyCode() {
+            if (!currentRoomId) return;
+            navigator.clipboard.writeText(currentRoomId).then(() => {
+                showToast("Room Code Copied!");
+            });
+        }
+
+        function showToast(message) {
+            const x = document.getElementById("toast");
+            x.innerText = message;
+            x.className = "show";
+            setTimeout(function(){ x.className = x.className.replace("show", ""); }, 3000);
+        }
+    </script>
+</body>
+</html>
