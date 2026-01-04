@@ -3,8 +3,10 @@ package signaling
 import (
 	"encoding/json"
 	"log"
+	"math/rand"
 	"mini-conference/server/sfu"
 	"net/http"
+	"sync"
 
 	"github.com/gorilla/websocket"
 	"github.com/pion/webrtc/v4"
@@ -14,6 +16,23 @@ type Message struct {
 	Type string `json:"type"`
 	Data string `json:"data"`
 }
+
+type Participant struct {
+	Conn *websocket.Conn
+	Role string
+}
+
+type Room struct {
+	ID     string
+	Host   *Participant
+	Guests map[*websocket.Conn]*Participant
+	Lock   sync.Mutex
+}
+
+var (
+	Rooms     = make(map[string]*Room)
+	RoomsLock sync.Mutex
+)
 
 var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool {
@@ -29,14 +48,42 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
-	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
+	var currentRoom *Room
+	var currentParticipant *Participant
+	var pc *webrtc.PeerConnection
+
+	defer func() {
+		if currentRoom != nil && currentParticipant != nil {
+			currentRoom.Lock.Lock()
+			if currentParticipant.Role == "host" {
+				log.Printf("Host left room %s. Closing room.", currentRoom.ID)
+				for _, guest := range currentRoom.Guests {
+					guest.Conn.WriteJSON(Message{Type: "room_closed", Data: "Host has left the conference"})
+					guest.Conn.Close()
+				}
+				currentRoom.Lock.Unlock()
+
+				RoomsLock.Lock()
+				delete(Rooms, currentRoom.ID)
+				sfu.DeleteRoom(currentRoom.ID)
+				RoomsLock.Unlock()
+			} else {
+				delete(currentRoom.Guests, conn)
+				currentRoom.Lock.Unlock()
+				broadcastUserList(currentRoom)
+			}
+		}
+		if pc != nil {
+			pc.Close()
+		}
+	}()
+
+	pc, err = webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		log.Print("PeerConnection error:", err)
 		return
 	}
-	defer pc.Close()
 
-	// Setiap kali Pion nemu jalur (IP/Port) di sisi server, kirim ke browser
 	pc.OnICECandidate(func(i *webrtc.ICECandidate) {
 		if i == nil {
 			return
@@ -50,21 +97,72 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	for {
 		var msg Message
-		// Baca pesan JSON dari browser
 		err := conn.ReadJSON(&msg)
 		if err != nil {
-			log.Println("User disconnected")
 			break
 		}
 
-		// Pilah pesan berdasarkan Type
 		switch msg.Type {
-		case "role":
-			if msg.Data == "speaker" {
-				sfu.SetupSpeaker(pc) // Logic: Terima stream
-			} else {
-				sfu.SetupListener(pc) // Logic: Kasih stream
+		case "create_room":
+			roomID := generateRoomID()
+			RoomsLock.Lock()
+			for {
+				if _, exists := Rooms[roomID]; !exists {
+					break
+				}
+				roomID = generateRoomID()
 			}
+
+			_, err := sfu.CreateRoom(roomID)
+			if err != nil {
+				RoomsLock.Unlock()
+				conn.WriteJSON(Message{Type: "error", Data: "Failed to create SFU room"})
+				continue
+			}
+
+			newRoom := &Room{
+				ID:     roomID,
+				Guests: make(map[*websocket.Conn]*Participant),
+			}
+			participant := &Participant{Conn: conn, Role: "host"}
+			newRoom.Host = participant
+			Rooms[roomID] = newRoom
+			RoomsLock.Unlock()
+
+			currentRoom = newRoom
+			currentParticipant = participant
+
+			sfu.SetupSpeaker(pc, roomID)
+
+			conn.WriteJSON(Message{Type: "room_created", Data: roomID})
+
+		case "join_room":
+			roomID := msg.Data
+			RoomsLock.Lock()
+			room, exists := Rooms[roomID]
+			RoomsLock.Unlock()
+
+			if !exists {
+				conn.WriteJSON(Message{Type: "error", Data: "Room unavailable"})
+				continue
+			}
+
+			room.Lock.Lock()
+			participant := &Participant{Conn: conn, Role: "guest"}
+			room.Guests[conn] = participant
+			room.Lock.Unlock()
+
+			currentRoom = room
+			currentParticipant = participant
+
+			err := sfu.SetupListener(pc, roomID)
+			if err != nil {
+				conn.WriteJSON(Message{Type: "error", Data: "Failed to join SFU room"})
+				continue
+			}
+
+			conn.WriteJSON(Message{Type: "joined_success", Data: roomID})
+			broadcastUserList(room)
 
 		case "offer":
 			handleOffer(conn, pc, msg.Data)
@@ -72,6 +170,23 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		case "candidate":
 			HandleCandidate(pc, msg.Data)
 		}
+	}
+}
+
+func broadcastUserList(room *Room) {
+	room.Lock.Lock()
+	defer room.Lock.Unlock()
+
+	count := len(room.Guests)
+	data, _ := json.Marshal(map[string]int{"guest_count": count})
+
+	msg := Message{Type: "user_update", Data: string(data)}
+
+	if room.Host != nil {
+		room.Host.Conn.WriteJSON(msg)
+	}
+	for _, guest := range room.Guests {
+		guest.Conn.WriteJSON(msg)
 	}
 }
 
@@ -86,17 +201,21 @@ func HandleCandidate(pc *webrtc.PeerConnection, data string) {
 func handleOffer(conn *websocket.Conn, pc *webrtc.PeerConnection, data string) {
 	offer := webrtc.SessionDescription{}
 	json.Unmarshal([]byte(data), &offer)
-
-	// 1. Simpan tawaran dari browser
 	pc.SetRemoteDescription(offer)
-
-	// 2. Server bikin jawaban (Answer)
 	answer, _ := pc.CreateAnswer(nil)
-
-	// 3. Simpan jawaban di server sendiri
 	pc.SetLocalDescription(answer)
-
-	// 4. Kirim jawaban balik ke browser via WebSocket
 	answerJSON, _ := json.Marshal(answer)
-	conn.WriteJSON(Message{Type: "answer", Data: string(answerJSON)})
+	conn.WriteJSON(Message{
+		Type: "answer",
+		Data: string(answerJSON),
+	})
+}
+
+func generateRoomID() string {
+	const charset = "abcdefghijklmnopqrstuvwxyz0123456789"
+	b := make([]byte, 6)
+	for i := range b {
+		b[i] = charset[rand.Intn(len(charset))]
+	}
+	return string(b)
 }
